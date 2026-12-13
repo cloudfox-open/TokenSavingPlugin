@@ -2,7 +2,7 @@
 
 # TokenSavingPlugin
 
-> SillyTavern exclusive · n+m segmented growth strategy context compression plugin  
+> SillyTavern exclusive · real-token trigger · n+m segmented growth strategy context compression plugin  
 > Ultimate cache hit optimization · automatic sliding window · smart parameter presets
 
 **Tags**: `<SillyTavern>` `<sillytavern>` `<plugin>` `<cache hit>` `<roleplay>` `<context>` `<prompt>` `<caching mechanism>` `<SillyTavern plugin>` `<save money>` `<API>` `<LLM>` `<summary>` `<abstract>` `<Token>` `<Big Fat Fish>`
@@ -31,7 +31,7 @@
 
 TokenSavingPlugin is a context compression and cache hit optimization plugin for SillyTavern. It can raise the cache hit rate from about 50% to 90% or even 94%.
 
-Powered by the **n+m segmented growth strategy**, when the conversation length exceeds the threshold, the plugin automatically compresses distant conversation content into summaries and appends them to the **FCC (Frozen Compression Codex)** block. While fully preserving narrative coherence, it greatly reduces Token consumption.
+Powered by the **n+m segmented growth strategy + real-token window budget**, when the compressible history fills the budget trigger line, the plugin automatically compresses distant conversation content into summaries and appends them to the **FCC (Frozen Compression Codex)** block. While fully preserving narrative coherence, it greatly reduces Token consumption.
 
 ---
 
@@ -113,7 +113,9 @@ This plugin compresses history overflowing the window into 200–300 Token summa
 
 ## Core Features
 
-- **n+m segmented growth strategy**: Self-developed sliding window mechanism, automatically manages conversation history, and keeps compression behavior stable and controllable.
+- **Real-token trigger + n+m segmented growth**: counts the actual tokens of visible history; window budget = available context (output reserve already deducted) − fixed prefix − retained n rounds. Compression starts when compressible history reaches 88% of the budget.
+- **Read-only m indicator**: m no longer participates in triggering; it only shows an estimate of "rounds left" on the panel.
+- **Retained-window guard**: if prefix + retained n rounds already consume the whole window, auto compression pauses with a warning to avoid repeated compression.
 - **Frozen Compression Codex (FCC)**: Summaries are append-only and do not modify existing content, maximizing API prefix cache hit rate.
 - **Smart presets**: Automatically recommends optimal parameters based on model context window size, based on extensive measured cost data.
 - **Triple explosion-proof protection**: Prompt length validation + low-level code hard truncation + FCC budget folding multi-layer fallback.
@@ -161,47 +163,42 @@ Click `Install Extension` to complete installation.
 | ---- | :--- | -----: | :------ |
 | Enable auto compression | Plugin master switch | On | — |
 | n (preserved original turns) | Permanently keep the latest n turns of dialogue as original text, not compressed | 5 | 3~6 |
-| m (sliding window increment) | Triggers compression when visible turns exceed `n+m`. **Auto-computed**; the input is read-only | Auto | — |
-| **Window fill target** | When auto-computing m, the chat window (available context − prefix) is filled up to this ratio before compression triggers. **Editable**; editing switches to "Custom", the Auto preset restores 88% | **88%** | 85~90% |
+| m (sliding window increment) | **Display only**: estimates how many rounds are left from the window budget and recent average message size. Read-only | Auto | — |
+| **Window fill target** | Compression starts when compressible history (visible history − retained n rounds) reaches this ratio of the window budget. Window budget = available context (output reserve already deducted) − fixed prefix − retained n rounds. **Editable**; editing switches to "Custom", the Auto preset restores 88% | **88%** | 85~90% |
 | Single summary limit | Maximum Token count of the summary produced by one compression | 210 | 150~400 |
 | FCC total budget | Maximum Token limit of the FCC block; folding triggers when exceeded | 525 | 400~2000 |
 | Block size | Text block size per compression request, derived from the compress context cap | Auto | — |
 | Compress context cap | Context limit temporarily raised during compression, restored after | 64000 | 32000~128000 |
 | Max API calls | Max AI calls per compression (auto-raised for large content, hard cap 30) | 4 | 3~8 |
-| Prefix usage | Tokens used by constant content (world info + character card + system prompt). **Auto-measured, read-only** | Auto | — |
+| Prefix usage | Fixed overhead: main prompt + persona + world info + retained n rounds of raw chat. **Auto-measured, read-only** | Auto | — |
 
-> The former "Token fallback threshold" has been removed: the adaptive m already allocates the window by token volume, and an extra percentage backstop conflicts with it.
+> Triggering is based only on real tokens; the old "visible turns > n+m" and "Token fallback threshold" rules are no longer used.
 
-### m Value: Auto-Computed (no longer fixed)
+### Trigger Condition: Real Tokens (m is Display-Only)
 
-Since v1.0.3, **m is no longer fixed per tier**; it is allocated from the chat's actual message volume:
+Since v1.1.0, triggering no longer depends on turns or m; it compares real tokens directly:
 
 ```
-window budget = available context (SillyTavern already deducted the output reserve) − prefix
-target        = window budget × window fill target (default 88%)
-m             = floor( target ÷ avg tokens per round ) − n
+C  = available context (getMaxPromptTokens; SillyTavern already deducted the output reserve)
+P  = fixed prefix (main prompt + persona + world info + character card/FCC/other)
+R  = tokens of the retained latest n rounds
+B  = C − P − R                 // window budget
+Hc = visible history tokens − R // compressible history
+Trigger: Hc ≥ B × window fill target (default 88%)
 ```
 
-- **Average tokens per round** is taken from the last **30 rounds** (60 messages); 1 round = 1 user + 1 AI message.
-- So m shrinks as messages get longer and grows as they get shorter, keeping the trigger at the intended token ratio.
-- The m input is **read-only** and the full formula (including the averaging sample range) is shown below it. Editing it switches to "Custom Configuration".
+- Old messages are counted no matter how far they slide back, so large messages can no longer "disappear" outside an averaging sample.
+- After compression only the latest n rounds remain, `Hc` drops to near 0, and compression will not immediately retrigger.
+- The m input is **read-only** and only shows an estimate of "rounds left"; it does not participate in triggering.
+- If prefix + retained n rounds already consume the whole window (budget < 256 tokens), auto compression pauses with a hint to reduce n or use a larger context, avoiding one compression per round.
 
-Example for an 8k context with a 2881-token prefix:
+Example with 8k context, 768 output reserve, 2881-token prefix and 900 tokens for 5 retained rounds:
 
-| Window fill target | Target tok | m | Window cap | Total usage at trigger |
-| ----: | ----: | ----: | ----: | ----: |
-| 85% | 3862 | 50 | 55 rounds | 90% |
-| **88% (default)** | **3998** | **52** | **57 rounds** | **92%** |
-| 90% | 4089 | 54 | 59 rounds | 94% (observed to just overflow the context) |
-
-Estimated behavior at an 8192 context:
-
-| Avg per message | Auto m | Trigger round | Window / context |
-| ---- | -------: | -------: | -------: |
-| 50 tok | 55 | 61 | 74% |
-| 100 tok | 25 | 31 | 76% |
-| 150 tok | 15 | 21 | 77% |
-| 240 tok | 7 | 13 | 76% |
+```
+C = 8192 − 768 = 7424
+B = 7424 − 2881 − 900 = 3643
+Trigger line = 3643 × 88% ≈ 3206 tokens (compressible history)
+```
 
 ### Smart Presets Panel
 
@@ -209,7 +206,7 @@ The panel includes 1 one-click preset; click to apply the optimal parameters for
 
 | Preset | Applicable Scenario | Features |
 | ---- | :--- | :--- |
-| Auto | Default recommendation (only preset) | Auto-selects n / m / summary cap / FCC budget / block size per context length |
+| Auto | Default recommendation (only preset) | Auto-selects n / summary cap / FCC budget / block size per context length; m is display-only |
 
 > After manually modifying any parameter, the plugin automatically switches to "Custom Configuration", and the preset button is deselected.
 > When the context tier changes (e.g. switching to a model with a larger context), the "Auto" preset re-applies that tier's parameters.
@@ -219,15 +216,17 @@ The panel includes 1 one-click preset; click to apply the optimal parameters for
 ## Measured Cost Data
 
 > Data based on real DeepSeek API stress tests.
+>
+> The table below was measured under the v1.0.x m-based trigger and is kept as a reference for context tiers and cost. Since v1.1.0 the trigger uses real tokens; the conclusions still apply.
 
-| Context | m Value | Calls | Total Cost (CNY) | Unit Price (CNY/call) | Conclusion |
+| Context | m Value (legacy) | Calls | Total Cost (CNY) | Unit Price (CNY/call) | Conclusion |
 | ---- | -------: | -------: | -------: | -------: | :--- |
 | 4096 | 3 | 56 | 0.06 | 0.00107 | Compression triggers too frequently |
 | 4096 | 12 | 118 | 0.10 | 0.00085 | Performance clearly improved |
 | 8192 | 28 | 106 | 0.05 | 0.00047 | Optimal sweet spot configuration |
 | 8192 | 60 | 329 | 0.18 | 0.00055 | Single compression cost rises |
 
-**Core conclusion**: In 8192 context window scenarios, the single request cost is about half of 4096, thanks to a longer and more stable cache prefix. m is now **auto-computed** from actual message volume (targeting an 85% context fill) instead of a fixed per-tier coefficient.
+**Core conclusion**: In 8192 context window scenarios, the single request cost is about half of 4096, thanks to a longer and more stable cache prefix. Since v1.1.0 the window budget is computed from real tokens, making triggering more stable and independent of a 60-message average.
 
 ---
 
@@ -236,8 +235,8 @@ The panel includes 1 one-click preset; click to apply the optimal parameters for
 ### Data Flow
 
 1. AI reply completes.
-2. Calculate the current visible dialogue turns and Token usage ratio.
-3. Determine the trigger condition: window overflow (turns > `n+m`) **or** Token ≥ threshold.
+2. Count the real tokens of visible history (including each message's speaker prefix) and separately count the retained n rounds.
+3. Compute the window budget = available context (output reserve already deducted) − fixed prefix − retained n rounds; trigger when compressible history ≥ budget × fill target.
 4. Temporarily raise the context to the "compress context cap", sized by the actual content to compress.
 5. Lock the input box + hide messages to be compressed.
 6. Submit in chunks to AI for compression (whole history first; block cap 49152 tokens).
@@ -251,15 +250,15 @@ The panel includes 1 one-click preset; click to apply the optimal parameters for
 <details>
 <summary><b>Q1: Why doesn't the plugin trigger compression at the beginning of a chat?</b></summary>
 
-Compression starts only when **either** condition is met: visible dialogue turns exceed `n + m`; or the Token percentage reaches the threshold (default 80%). The first few turns are the "growth stage"; just continue chatting normally.
+Compression starts only when the real-token condition is met: compressible history (visible history − retained n rounds) ≥ window budget × window fill target (default 88%). The first few turns are the "growth stage"; just continue chatting normally.
 
 </details>
 
 <details>
 <summary><b>Q2: Compression triggers too frequently / doesn't trigger for a long time?</b></summary>
 
-- **Compression too frequent**: lower the "Window fill target" (e.g. 88% → 85%) so the window holds more rounds before triggering.
-- **Compression not triggered for a long time**: raise the "Window fill target" (e.g. 88% → 90%), or check whether the prefix is consuming too much context.
+- **Compression too frequent**: raise the "Window fill target" (e.g. 88% → 92%) so more compressible tokens are needed before triggering; you can also reduce n to compress more content per run.
+- **Compression not triggered for a long time**: lower the "Window fill target" (e.g. 88% → 85%) or increase n; also check whether "Prefix usage" is so large that the window budget becomes tiny. Click the window badge to inspect the live `Hc / trigger line` diagnostics.
 
 </details>
 
@@ -313,6 +312,15 @@ This was due to plugin code; it has now been fixed.
 ## Changelog
 
 Full changelog is available in `CHANGELOG.md`.
+
+### v1.1.0
+
+- Compression trigger now uses real tokens: compressible history ≥ (available context − fixed prefix − retained n rounds) × fill target.
+- m is now a read-only display and no longer participates in triggering; the panel shows the window budget, used compressible history and estimated rounds left.
+- Prefix usage now includes main prompt + persona + world info + retained n rounds, with a visible category breakdown.
+- Added a retained-window guard: when the window budget is below 256 tokens, auto compression pauses with a hint to avoid repeated compression.
+- The progress bar now reflects real context usage, with its red threshold derived from the real trigger point.
+- Fixed the edge case where 2n+1 messages could be misjudged as having nothing to compress.
 
 ### v1.0.3
 

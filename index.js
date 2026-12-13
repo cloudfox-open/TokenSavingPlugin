@@ -1,5 +1,12 @@
 /**
- * TokenSavingPlugin v1.0.3 - 去自检 · 单块优先压缩
+ * TokenSavingPlugin v1.1.0 - 真实 token 触发
+ *
+ * v1.1.0 改动：
+ *   - 触发不再依赖「轮数 + 60 条均值」，改为真实 token 判定：
+ *       Hc ≥ (可用上下文 − 固定前缀 − 保留 n 轮原文) × 填充目标
+ *   - m 降级为只读展示，只用于在面板上估算「还能聊几轮」。
+ *   - 前缀统计包含主提示词、人格描述、世界书、保留的 n 轮原文等固定开销。
+ *   - 当「前缀 + 保留轮」吃光窗口预算时停止自动压缩并提示，避免反复压缩。
  *
  * v1.0.3 改动：
  *   - 彻底移除 Feynman 质量自检：删除开关、自检 Prompt、自检函数与相关文案。
@@ -60,10 +67,11 @@ const I18N = {
         lang_btn_label: 'EN',
 
         status_ready: '就绪',
-        status_growing: '🌱 生长阶段（{rounds}/{max} 轮, {percent}%）',
-        status_overflow: '🗜️ 窗口溢出（{rounds}/{max} 轮），压缩中...',
+        status_growing: '🌱 生长阶段（可压缩 {used}/{target} tok, 窗口 {percent}%）',
+        status_overflow: '🗜️ 窗口超预算（可压缩 {used}/{target} tok），压缩中...',
         status_manual: '⚡ 手动压缩中...',
         status_too_few: '消息太少（{rounds} 轮 ≤ n={n}）',
+        status_budget_guard: '⚠️ 窗口预算不足：前缀 {prefix} + 保留 {retain} ≥ 可用上下文 {max} tok，无法自动压缩（请减小 n 或换大上下文）',
         status_compressing: 'AI 压缩 {count} 条旧消息...',
         status_folding: 'FCC 超出上限，折叠重组中... (API {current}/{max})',
         status_complete: '✅ 压缩完成，保留最近 {rounds} 轮原文 (API {api}次)',
@@ -89,7 +97,7 @@ const I18N = {
         err_fatal_api: 'API 调用失败（可能余额不足 / 密钥无效 / 无权限）：{msg}',
 
         preset_title: '智能预设',
-        preset_hint: '根据当前模型上下文长度自动选择最优参数（n=5，滑动窗口增量按上下文翻倍）。修改任一参数会标记为「自定义」。',
+        preset_hint: '按当前模型上下文自动配置保留轮数、摘要上限与窗口预算；触发由真实 token 决定。修改任一参数会标记为「自定义」。',
         preset_auto: '自动（推荐）',
         preset_auto_desc: '均衡成本与质量（唯一预设）',
 
@@ -99,16 +107,16 @@ const I18N = {
         window_n_label: '保留最近原文轮数',
         window_n_desc: '始终保留最近 n 轮对话原文（不压缩）',
         window_m_label: '滑动窗口增量',
-        window_m_desc: '可见轮数超过 n+m 时触发压缩，压缩后回到 n 轮',
+        window_m_desc: '参考值：按窗口预算与近期平均消息量估算，只用于展示，不参与触发',
         window_m_auto: '自动计算中…',
-        window_m_auto_idle: '自动：待有聊天消息后按平均消息量计算',
-        window_m_auto_detail: '自动：最近 {recent} 条平均 {avg} tok/条，已扣前缀 {prefix} tok，按窗口填满上下文 {fill}% 计算',
-        window_m_manual: '自定义：m 由你手动指定（删除预设后不再自动计算）',
+        window_m_auto_idle: '自动：有聊天记录后按真实 token 预算估算',
+        window_m_auto_detail: '自动：窗口预算 {budget} tok，可压缩历史已用 {used} tok，还能聊约 {rounds} 轮',
+        window_m_manual: '自动：m 仅展示，由窗口预算推算',
         toast_window_custom: '已切换为自定义配置：m 交回手动控制',
         legend_retain: '保留区 (1~n)',
         legend_compress: '压缩区 (n+1~n+m)',
         fill_percent_label: '窗口填充目标 (%)',
-        fill_percent_desc: '自动计算 m 时，把「可用上下文 − 前缀」这段聊天窗口填到该比例即触发压缩。默认 88%（实测 90% 会刚好挤出上下文）。改动后转为「自定义配置」，点「自动」预设可恢复默认值。',
+        fill_percent_desc: '触发阈值：可压缩历史（可见历史 − 保留 n 轮原文）达到窗口预算的该比例时压缩。窗口预算 = 可用上下文（已扣输出预留）− 固定前缀 − 保留 n 轮。默认 88%。改动后转为「自定义配置」，点「自动」预设可恢复默认值。',
         threshold_title: '预算与摘要',
         summary_label: '单次摘要上限 (tok)',
         summary_desc: '防止单次摘要过大导致上下文爆炸',
@@ -121,7 +129,7 @@ const I18N = {
         compress_context_label: '压缩发送上限 (tok)',
         compress_context_desc: '压缩时临时把 SillyTavern 的上下文上限放宽到该值，压缩完恢复。0 = 跟随 SillyTavern 设置。API 支持大上下文时建议填 64000 或 128000（如 DeepSeek），避免压缩报错。',
         prefix_tokens_label: '前缀占用 (tok)',
-        prefix_tokens_desc: '世界书 + 角色设定 + 系统提示词等恒定内容占用的上下文，由插件在每次生成时自动测量（不可手动修改）。计算自适应 m 时会先扣掉它，否则「前缀 + 历史」会超出上下文窗口。',
+        prefix_tokens_desc: '主提示词 + 人格描述 + 世界书 + 保留的 n 轮原文等固定开销，由插件自动测量（不可手动修改）。窗口预算会先扣除它，避免「前缀 + 保留轮」挤爆上下文。',
         prefix_status_auto: '自动测量：{value} tok（{source}）',
         prefix_source_measured: '运行时实测',
         prefix_source_blocks: '提示词管理器（Token Counter）加总',
@@ -133,7 +141,7 @@ const I18N = {
         btn_clear: '清除 FCC',
 
         fcc_panel_title: 'FCC 摘要内容',
-        footer_hint: '💡 实测最优：n=5；m 已改为按最近消息平均量自动计算，目标把可见窗口填满上下文的 85%',
+        footer_hint: '💡 触发由真实 token 决定：可压缩历史填满窗口预算的 88% 即压缩；m 仅作展示',
         metric_rounds: '轮数',
         metric_context: '上下文',
         metric_fcc: 'FCC',
@@ -190,10 +198,11 @@ const I18N = {
         lang_btn_label: '中文',
 
         status_ready: 'Ready',
-        status_growing: '🌱 Growing ({rounds}/{max} rounds, {percent}%)',
-        status_overflow: '🗜️ Window overflow ({rounds}/{max}), compressing...',
+        status_growing: '🌱 Growing (compressible {used}/{target} tok, window {percent}%)',
+        status_overflow: '🗜️ Over budget (compressible {used}/{target} tok), compressing...',
         status_manual: '⚡ Manual compression...',
         status_too_few: 'Too few messages ({rounds} rounds ≤ n={n})',
+        status_budget_guard: '⚠️ Window budget too small: prefix {prefix} + retained {retain} ≥ available {max} tok. Auto compression paused (reduce n or use a larger context).',
         status_compressing: 'AI compressing {count} old messages...',
         status_folding: 'FCC over cap, folding... (API {current}/{max})',
         status_complete: '✅ Compression complete, kept latest {rounds} rounds (API {api})',
@@ -219,7 +228,7 @@ const I18N = {
         err_fatal_api: 'API call failed (possible insufficient balance / invalid key / forbidden): {msg}',
 
         preset_title: 'Smart Preset',
-        preset_hint: 'Auto-selects optimal parameters based on your model context length (n=5, m doubles per tier). Editing any parameter marks it as Custom.',
+        preset_hint: 'Auto-configures retained rounds, summary cap and window budget for your model context. Compression is triggered by real tokens. Editing any parameter marks it as Custom.',
         preset_auto: 'Auto (recommended)',
         preset_auto_desc: 'Balanced cost & quality (only preset)',
 
@@ -229,16 +238,16 @@ const I18N = {
         window_n_label: 'Retain recent rounds',
         window_n_desc: 'Always keep the latest n rounds of raw chat (uncompressed)',
         window_m_label: 'Sliding window increment',
-        window_m_desc: 'Trigger compression when visible rounds exceed n+m; shrink back to n',
+        window_m_desc: 'Display only: estimated from the window budget and recent average message size; not used to trigger compression',
         window_m_auto: 'Auto-calculating…',
-        window_m_auto_idle: 'Auto: computed from average message size once chat has messages',
-        window_m_auto_detail: 'Auto: last {recent} msgs avg {avg} tok each; prefix {prefix} tok deducted; sized to fill {fill}% of context',
-        window_m_manual: 'Custom: m is set manually (no longer auto-computed)',
+        window_m_auto_idle: 'Auto: estimated from the real token budget once chat has messages',
+        window_m_auto_detail: 'Auto: window budget {budget} tok, compressible history {used} tok, about {rounds} more rounds',
+        window_m_manual: 'Auto: m is display-only and derived from the window budget',
         toast_window_custom: 'Switched to Custom config: m is now under manual control',
         legend_retain: 'Retain (1~n)',
         legend_compress: 'Compress (n+1~n+m)',
         fill_percent_label: 'Window fill target (%)',
-        fill_percent_desc: 'When auto-computing m, the chat window (available context − prefix) is filled up to this ratio before compression triggers. Default 88% (90% was observed to just overflow the context). Editing switches to "Custom"; the Auto preset restores the default.',
+        fill_percent_desc: 'Trigger threshold: compression starts when compressible history (visible history − retained n rounds) reaches this ratio of the window budget. Window budget = available context (output reserve already deducted) − fixed prefix − retained n rounds. Default 88%. Editing switches to "Custom"; the Auto preset restores the default.',
         threshold_title: 'Budget & Summary',
         summary_label: 'Max summary tokens (tok)',
         summary_desc: 'Prevents a single summary from bloating the context',
@@ -251,7 +260,7 @@ const I18N = {
         compress_context_label: 'Compress context cap (tok)',
         compress_context_desc: 'Temporarily raises SillyTavern\'s context limit during compression, restores after. 0 = follow SillyTavern setting. For APIs with large context (e.g. DeepSeek), set to 64000 or 128000 to avoid compression errors.',
         prefix_tokens_label: 'Prefix usage (tok)',
-        prefix_tokens_desc: 'Context consumed by constant content: world info + character definition + system prompt. Measured automatically on every generation (not editable). It is subtracted before computing the adaptive m, otherwise "prefix + history" would exceed the context window.',
+        prefix_tokens_desc: 'Fixed overhead: main prompt + persona + world info + the retained n rounds of raw chat. Measured automatically (not editable). The window budget subtracts it first to avoid prefix + retained rounds overflowing the context.',
         prefix_status_auto: 'Auto-measured: {value} tok ({source})',
         prefix_source_measured: 'runtime measured',
         prefix_source_blocks: 'summed from prompt manager (Token Counter)',
@@ -263,7 +272,7 @@ const I18N = {
         btn_clear: 'Clear FCC',
 
         fcc_panel_title: 'FCC Summary Content',
-        footer_hint: '💡 Tested optimal: n=5; m is now auto-computed from recent average message size to fill 85% of the context',
+        footer_hint: '💡 Trigger is real-token based: compression starts when compressible history fills 88% of the window budget; m is display-only',
 
         metric_rounds: 'Rounds',
         metric_context: 'Context',
@@ -968,35 +977,48 @@ async function runCompression(settings, reason, manual = false) {
     const chat = ctx.chat;
     if (!chat || chat.length === 0) return;
 
-    const visibleMsgs = chat.filter(m => m.mes && !m.is_system);
+    const visibleMsgs = chat.filter(m => m.mes && !m.isSystem && !m.is_system);
     if (visibleMsgs.length === 0) return;
 
-    const fullText = visibleMsgs.map(m => m.mes).join('\n');
-    const currentTokens = await countTokens(fullText);
-    const maxTokens = (typeof getMaxPromptTokens === 'function' ? getMaxPromptTokens() : 4096) || 4096;
-    const usagePercent = (currentTokens / maxTokens) * 100;
-
-    const totalRounds = Math.floor(visibleMsgs.length / 2);
+    // 触发判定完全基于真实 token：
+    //   B  = 可用上下文（已扣输出预留）− 固定前缀 − 保留 n 轮原文
+    //   Hc = 可见历史 − 保留 n 轮原文
+    //   Hc ≥ B × 填充目标 → 压缩
+    // m 只用于面板展示，不再参与判断。
+    const windowInfo = await computeWindowInfo(settings, visibleMsgs);
+    const { maxCtx, prefixTokens, retainTokens, budget, triggerTokens, compressible } = windowInfo;
+    const totalRounds = windowInfo.totalRounds;
     const n = Math.max(1, Number(settings.n) || 5);
+    settings.m = windowInfo.m;
 
-    // m 由「最近消息平均量」自动分配，目标是把窗口预算填到 settings.fillPercent，
-    // 而非固定轮数：剧情变长时 m 自动变小，变短时自动变大。
-    // 注：不再有独立的「Token 兜底阈值」——自适应 m 已按 Token 量分配窗口，
-    //     再加一个百分比兜底会与之冲突（可能提前触发或永远轮不到）。
-    const adaptive = computeAdaptiveM(settings, visibleMsgs);
-    const m = adaptive.m;
-    settings.m = m;
+    const usagePercent = maxCtx > 0
+        ? Math.min(100, ((windowInfo.totalTokens + prefixTokens) / maxCtx) * 100)
+        : 0;
+    const overBudget = budget >= COMPRESS_MIN_BLOCK && compressible >= triggerTokens;
 
-    const overWindow = totalRounds > n + m;
-
-    if (!manual && !overWindow) {
-        updateStatus(`状态: ${t('status_growing', { rounds: totalRounds, max: n + m, percent: usagePercent.toFixed(1) })}`);
+    // 用消息条数判断，避免「2n+1 条消息」被 floor 成 n 轮后误判为无可压缩
+    if (visibleMsgs.length <= n * 2) {
+        if (manual) updateStatus(`状态: ${t('status_too_few', { rounds: totalRounds, n })}`);
         updateMetrics(settings);
         return;
     }
 
-    if (totalRounds <= n) {
-        if (manual) updateStatus(`状态: ${t('status_too_few', { rounds: totalRounds, n })}`);
+    if (!manual && !overBudget) {
+        if (budget < COMPRESS_MIN_BLOCK) {
+            // 前缀 + 保留轮本身已经吃光窗口：自动压缩压不出空间，
+            // 直接提示，避免退化成「每聊一轮压一轮」。
+            updateStatus(`状态: ${t('status_budget_guard', {
+                prefix: prefixTokens,
+                retain: retainTokens,
+                max: maxCtx,
+            })}`);
+        } else {
+            updateStatus(`状态: ${t('status_growing', {
+                used: Math.round(compressible),
+                target: Math.round(triggerTokens),
+                percent: usagePercent.toFixed(1),
+            })}`);
+        }
         updateMetrics(settings);
         return;
     }
@@ -1006,8 +1028,11 @@ async function runCompression(settings, reason, manual = false) {
     lockInput('TokenSaving...');
     $('#tokensaving_stop_btn').show();
 
-    if (overWindow) {
-        updateStatus(`状态: ${t('status_overflow', { rounds: totalRounds, max: n + m })}`);
+    if (overBudget) {
+        updateStatus(`状态: ${t('status_overflow', {
+            used: Math.round(compressible),
+            target: Math.round(triggerTokens),
+        })}`);
     } else {
         // 走到这里只有「手动点立即压缩」
         updateStatus(`状态: ${t('status_manual')}`);
@@ -1621,34 +1646,39 @@ function updateMetrics(settings) {
     });
 }
 
+let metricsInFlight = false;
+
 async function renderMetrics(settings) {
+    // 多个事件可能同时触发刷新；只跑一份，避免重复分词与面板闪烁
+    if (metricsInFlight) return;
+    metricsInFlight = true;
     try {
         const ctx = SillyTavern.getContext();
         const chat = ctx.chat || [];
         const visibleMsgs = chat.filter(m => m.mes && !m.isSystem && !m.is_system);
-        const rounds = Math.floor(visibleMsgs.length / 2);
         const n = Math.max(1, Number(settings.n) || 5);
-        // 用自适应 m 作为窗口分母，保证面板显示与真实触发判定一致
-        const adaptiveM = computeAdaptiveM(settings, visibleMsgs).m;
-        const windowMax = n + adaptiveM;
+
+        // 真实 token 窗口预算：触发判定与面板展示共用同一份计算结果
+        const info = await computeWindowInfo(settings, visibleMsgs);
+        const rounds = info.totalRounds;
 
         const $rounds = $('#tokensaving_rounds');
         if ($rounds.length) {
-            $rounds.text(`${rounds} / ${windowMax}`);
-            $rounds.css('color', rounds > windowMax ? 'var(--ts-danger, #ef4444)' : '');
+            $rounds.text(`${rounds} / ${info.windowMaxRounds}`);
+            const over = info.budget >= COMPRESS_MIN_BLOCK
+                ? info.compressible >= info.triggerTokens
+                : true;
+            $rounds.css('color', over ? 'var(--ts-danger, #ef4444)' : '');
         }
 
-        let maxTokens = 4096;
-        try {
-            if (typeof getMaxPromptTokens === 'function') maxTokens = getMaxPromptTokens() || 4096;
-        } catch { /* ignore */ }
-
-        const fullText = visibleMsgs.map(x => x.mes).join('\n');
-
-        const approxPercent = Math.min(100, (estimateTokens(fullText) / maxTokens) * 100);
-        applyContextPercent(approxPercent, settings);
-
-        scheduleRealTokenCount(visibleMsgs, maxTokens, settings);
+        // 进度条显示「真实上下文占用」，红色阈值换成真实触发点
+        const occupancy = info.maxCtx > 0
+            ? Math.min(100, ((info.totalTokens + info.prefixTokens) / info.maxCtx) * 100)
+            : 0;
+        const triggerOccupancy = info.maxCtx > 0
+            ? Math.min(100, ((info.prefixTokens + info.retainTokens + info.triggerTokens) / info.maxCtx) * 100)
+            : 100;
+        applyContextPercent(occupancy, settings, triggerOccupancy);
 
         const fccTok = currentFCC?.content?.raw ? estimateTokens(currentFCC.content.raw) : 0;
         $('#tokensaving_fcctok').text(`${fccTok} tok`);
@@ -1656,14 +1686,16 @@ async function renderMetrics(settings) {
         const { size } = detectContextTier();
         $('#tokensaving_detected_ctx').text(`${size} tok`);
 
-        renderWindowVisual(n, adaptiveM, rounds, visibleMsgs.length);
+        renderWindowVisual(n, info.m, rounds, visibleMsgs.length);
 
         // 先算前缀构成（含异步 token 统计），再刷新诊断行，保证明细是同一轮的
-        await updatePrefixStatus(settings);
-        updateAutoWindowParams(settings, visibleMsgs);
+        await updatePrefixStatus(settings, info);
+        updateAutoWindowParams(settings, visibleMsgs, info);
         updateCompressionEstimate(settings, visibleMsgs);
     } catch (err) {
         console.warn('TokenSaving: updateMetrics 失败', err);
+    } finally {
+        metricsInFlight = false;
     }
 }
 
@@ -2192,49 +2224,81 @@ function resolvePrefixTokens(measuredHistoryTokens) {
     return computePrefixTokens();
 }
 
-// 刷新「前缀占用」的显示：把自动值写进只读输入框，并在下方标注来源
-async function updatePrefixStatus(settings) {
+// 刷新「前缀占用」的显示：
+//   前缀 = 固定前缀（主提示词 + 人格描述 + 世界书 + 角色卡/FCC 等）
+//        + 保留最近 n 轮原文
+// 这两部分都不可压缩，窗口预算会先扣除它们。
+async function updatePrefixStatus(settings, windowInfo = null) {
     const $status = $('#tokensaving_prefix_status');
     const $input = $('#tokensaving_prefix_tokens');
     if (!$status.length && !$input.length) return;
 
-    const msgs = (() => {
-        try {
-            const ctx = SillyTavern.getContext();
-            return (ctx?.chat || []).filter(m => m?.mes && !m.isSystem && !m.is_system);
-        } catch (e) { return []; }
-    })();
-    const histTok = Math.round(sumMessageChars(msgs) / 1.5);
-    const info = resolvePrefixTokens(histTok);
-
-    // 只读输入框始终展示当前自动值
-    if ($input.length) $input.val(info.value > 0 ? Math.round(info.value) : 0);
-
-    // 前缀明细：逐段 token 构成（实测路径才有 segments）
-    let breakdown = '';
-    let compactBreakdown = '';
-    if (info.source === 'measured') {
-        try {
-            const rows = await buildPrefixBreakdown();
-            if (rows.length) {
-                breakdown = rows
-                    .map(r => `#${r.index} ${r.label}：${r.chars} 字符 ≈ ${r.tok} tok`)
-                    .join('\n');
-                const total = rows.reduce((n, r) => n + r.tok, 0);
-                breakdown += `\n合计 ≈ ${total} tok（${rows.length} 段）`;
-                compactBreakdown = rows
-                    .map(r => `${r.label} ${r.tok}`)
-                    .join(' + ') + ` = ${total}`;
-            }
-        } catch (e) { /* 明细失败不影响主显示 */ }
+    let info = windowInfo;
+    if (!info) {
+        const msgs = (() => {
+            try {
+                const ctx = SillyTavern.getContext();
+                return (ctx?.chat || []).filter(m => m?.mes && !m.isSystem && !m.is_system);
+            } catch (e) { return []; }
+        })();
+        const stats = await computeHistoryTokenStats(settings, msgs);
+        const prefixInfo = resolvePrefixTokens(stats.total);
+        info = {
+            prefixTokens: Math.max(0, Math.round(Number(prefixInfo.value) || 0)),
+            prefixSource: prefixInfo.source,
+            retainTokens: Math.round(stats.retained),
+            retainCount: stats.retainCount,
+            retainChars: stats.retainedChars,
+        };
     }
+
+    const n = Math.max(1, Number(settings?.n) || 5);
+    const prefixTokens = Math.max(0, Math.round(info.prefixTokens || 0));
+    const retainTokens = Math.max(0, Math.round(info.retainTokens || 0));
+    const total = prefixTokens + retainTokens;
+
+    // 只读输入框展示「固定前缀 + 保留 n 轮」的合计
+    if ($input.length) $input.val(total);
+
+    // 固定前缀逐段明细（实测路径才有 segments）
+    let rows = [];
+    if (info.prefixSource === 'measured') {
+        try { rows = await buildPrefixBreakdown(); } catch (e) { rows = []; }
+    }
+    if (!rows.length && prefixTokens > 0) {
+        rows = [{ index: 1, role: 'system', chars: 0, tok: prefixTokens, label: '固定前缀' }];
+    }
+    if (retainTokens > 0) {
+        rows = rows.concat([{
+            index: rows.length + 1,
+            role: 'history',
+            chars: Number(info.retainChars) || 0,
+            tok: retainTokens,
+            label: `保留最近 ${n} 轮原文`,
+        }]);
+    }
+
+    const aggregated = aggregatePrefixRows(rows);
+    let breakdown = '';
+    if (rows.length) {
+        breakdown = rows
+            .map(r => `#${r.index} ${r.label}：${r.chars} 字符 ≈ ${r.tok} tok`)
+            .join('\n');
+        breakdown += '\n—— 归类 ——\n'
+            + aggregated.map(r => `${r.label}：${r.tok} tok`).join('\n');
+        breakdown += `\n合计：${total} tok（其中保留 ${n} 轮 ${retainTokens} tok）`;
+    }
+    const compactBreakdown = aggregated.length
+        ? aggregated.map(r => `${r.label} ${r.tok}`).join(' + ') + ` = ${total}`
+        : '';
+
     // 缓存供诊断行同步读取
     prefixState.breakdownText = breakdown;
     prefixState.breakdownCompact = compactBreakdown;
 
     if (!$status.length) return;
 
-    if (!info.value) {
+    if (!total) {
         $status.text(t('prefix_status_auto', {
             value: 0,
             source: t('prefix_source_none'),
@@ -2242,12 +2306,14 @@ async function updatePrefixStatus(settings) {
         return;
     }
     const baseText = t('prefix_status_auto', {
-        value: Math.round(info.value),
-        source: info.source === 'measured' ? t('prefix_source_measured')
-            : info.source === 'blocks' ? t('prefix_source_blocks')
+        value: total,
+        source: info.prefixSource === 'measured' ? t('prefix_source_measured')
+            : info.prefixSource === 'blocks' ? t('prefix_source_blocks')
                 : t('prefix_source_estimate'),
     });
-    $status.text(baseText);
+    // 把四类构成直接显示出来：主提示词 / 人格描述 / 世界书 / 保留 n 轮（其余归入其他）
+    const composition = aggregated.map(r => `${r.label} ${r.tok}`).join(' + ');
+    $status.text(composition ? `${baseText} · ${composition}` : baseText);
     // 完整构成放进 tooltip，鼠标悬停即可看到逐段明细
     if (breakdown) {
         $status.attr('title', breakdown);
@@ -2402,141 +2468,197 @@ async function buildPrefixBreakdown() {
     return rows;
 }
 
-// 把明细压成一行短文本，用于面板显示（过长则截断到前 3 段 + 其余合计）
-function formatPrefixBreakdown(rows) {
-    if (!rows || !rows.length) return '';
-    const shown = rows.slice(0, 3);
-    const restTok = rows.slice(3).reduce((n, r) => n + r.tok, 0);
-    const parts = shown.map(r => `${r.label} ${r.tok}`);
-    if (rows.length > 3) parts.push(`其他 ${restTok}`);
-    return parts.join(' + ');
+// 把逐段前缀归类成面板需要的四类：主提示词 / 人格描述 / 世界书 / 保留轮次，
+// 其余（角色卡系统提示词、FCC、其他插件注入等）统一归入「其他」。
+function prefixCategoryFor(label) {
+    const s = String(label || '');
+    if (/主提示词|Main Prompt/i.test(s)) return '主提示词';
+    if (/人格|Persona/i.test(s)) return '人格描述';
+    if (/世界书|World Info/i.test(s)) return '世界书';
+    if (/保留.*轮|retain/i.test(s)) return '保留轮次';
+    return '其他（角色卡/FCC/插件）';
 }
 
-function computeAdaptiveM(settings, visibleMsgs) {
+function aggregatePrefixRows(rows) {
+    const order = ['主提示词', '人格描述', '世界书', '保留轮次', '其他（角色卡/FCC/插件）'];
+    const sums = new Map(order.map(k => [k, 0]));
+    for (const r of (rows || [])) {
+        const key = prefixCategoryFor(r.label);
+        sums.set(key, (sums.get(key) || 0) + (Number(r.tok) || 0));
+    }
+    return order
+        .filter(k => (sums.get(k) || 0) > 0)
+        .map(k => ({ label: k, tok: Math.round(sums.get(k)) }));
+}
+
+// ==================== 真实 token 窗口预算 ====================
+// 触发压缩的唯一依据是「真实 token」，不再用轮数 + 字符估算。
+//   C  = 可用上下文（getMaxPromptTokens 已扣输出预留）
+//   P  = 固定前缀（主提示词 + 人格描述 + 世界书 + 角色卡/FCC 等）
+//   R  = 保留最近 n 轮原文的 token
+//   B  = C − P − R                 （窗口预算）
+//   Hc = 可见历史总 token − R      （可压缩历史）
+//   Hc ≥ B × 填充目标 → 触发压缩
+// m 只用于面板展示「还能聊几轮」，不参与任何判定。
+const messageTokenCache = new WeakMap();
+
+function formatMessageForCount(msg) {
+    const name = msg?.name || (msg?.is_user ? 'user' : 'assistant');
+    return `${name}: ${String(msg?.mes || '').trim()}`;
+}
+
+async function countMessageTokens(msg) {
+    if (!msg?.mes) return 0;
+    const text = formatMessageForCount(msg);
+    const cached = messageTokenCache.get(msg);
+    if (cached && cached.text === text) return cached.tokens;
+    const tokens = Math.max(1, Math.round(await countTokens(text)));
+    messageTokenCache.set(msg, { text, tokens });
+    return tokens;
+}
+
+async function computeHistoryTokenStats(settings, visibleMsgs) {
+    const msgs = Array.isArray(visibleMsgs) ? visibleMsgs : [];
     const n = Math.max(1, Number(settings?.n) || 5);
-    const avgTok = avgTokensPerMessage(visibleMsgs);
-    // 仅用于在诊断行里展示（ST 已从可用上下文中扣过，不参与窗口预算）
-    const responseLength = getOutputReserveTokens(settings);
+    const retainCount = Math.min(msgs.length, n * 2);
+    const retainedMsgs = retainCount > 0 ? msgs.slice(-retainCount) : [];
 
-    // 窗口预算 = 可用上下文 − 前缀（世界书 + 角色卡 + 系统提示词）
-    //
-    // ⚠️ 不要再减「输出预留」：getMaxPromptTokens() 返回的是 SillyTavern 已经扣掉
-    //    预留输出后的净可用值（本站 8192 − 768 = 7424）。再减一次会重复扣除、低估窗口。
-    const baseCtx = getAvailableContextTokens();
-    const historyTokensNow = Math.round(sumMessageChars(visibleMsgs) / 1.5);
-    const prefixInfo = resolvePrefixTokens(historyTokensNow);
-    const prefixTokens = Math.max(0, Number(prefixInfo.value) || 0);
-    const windowBudget = Math.max(
-        COMPRESS_MIN_BLOCK,
-        baseCtx - prefixTokens
-    );
-
-    if (avgTok <= 0) {
-        // 还没有可用消息：回落到预设值，保证首次触发行为稳定
-        return {
-            m: Math.max(1, Number(settings?.m) || 20),
-            avgTok: 0, avgRoundTokens: 0, budget: windowBudget,
-            targetTokens: windowBudget * getFillTarget(settings),
-            fillTarget: getFillTarget(settings),
-            baseCtx, responseLength, prefixTokens, prefixSource: prefixInfo.source,
-            msgCount: Array.isArray(visibleMsgs) ? visibleMsgs.length : 0,
-            fallback: true,
-        };
+    let retained = 0;
+    let retainedChars = 0;
+    for (const m of retainedMsgs) {
+        retained += await countMessageTokens(m);
+        retainedChars += String(m?.mes || '').length;
     }
 
-    const avgRoundTokens = avgTok * 2;
-    const fillTarget = getFillTarget(settings);
-    const targetTokens = windowBudget * fillTarget;
-    let m = Math.floor(targetTokens / avgRoundTokens) - n;
-    m = Math.max(1, Math.min(500, m));
-
-    if (diagMode) {
-        console.log('[TokenSaving 诊断] 自适应 m 计算依据', {
-            'ST 上下文 getMaxPromptTokens()': baseCtx,
-            '输出预留 responseLength': responseLength,
-            '前缀 tok': prefixTokens,
-            '前缀来源': prefixInfo.source,
-            '窗口预算 windowBudget': windowBudget,
-            '填充目标 85%': Math.round(targetTokens),
-            '可见消息条数': Array.isArray(visibleMsgs) ? visibleMsgs.length : 0,
-            '参与均值条数': Math.min(RECENT_AVG_WINDOW, Array.isArray(visibleMsgs) ? visibleMsgs.length : 0),
-            '平均单条 tok': Math.round(avgTok * 10) / 10,
-            '平均每轮 tok': Math.round(avgRoundTokens * 10) / 10,
-            '当前历史 tok（估）': historyTokensNow,
-            '算出 m': m,
-            'n': n,
-            '窗口上限 n+m': n + m,
-            '触发时总计 tok（估）': Math.round((n + m) * avgRoundTokens + prefixTokens + responseLength),
-            'activePreset': settings?.activePreset,
-            'compressContext': settings?.compressContext,
-            'blockTokens': settings?.blockTokens,
-        });
-    }
+    // 总历史一次整段分词，避免逐条调用；格式与请求侧 role/name 前缀一致。
+    const total = msgs.length
+        ? Math.max(1, Math.round(await countTokens(msgs.map(formatMessageForCount).join('\n'))))
+        : 0;
 
     return {
-        m, avgTok, avgRoundTokens, budget: windowBudget, targetTokens, fillTarget,
-        baseCtx, responseLength, prefixTokens, prefixSource: prefixInfo.source,
-        msgCount: Array.isArray(visibleMsgs) ? visibleMsgs.length : 0,
-        fallback: false,
+        total,
+        retained,
+        // 全部消息都在保留区时，不存在可压缩内容（整段分词与逐条分词会有几 token 的边界差）
+        compressible: retainCount >= msgs.length ? 0 : Math.max(0, total - retained),
+        retainCount,
+        retainedChars,
     };
 }
 
-// 把自适应 m 同步到界面（输入框只读展示 + 依据说明）
-function updateAutoWindowParams(settings, visibleMsgs) {
-    const $m = $('#tokensaving_m');
-    if (!$m.length) return;
+async function computeWindowInfo(settings, visibleMsgs) {
+    const msgs = Array.isArray(visibleMsgs) ? visibleMsgs : [];
+    const n = Math.max(1, Number(settings?.n) || 5);
+    // getMaxPromptTokens() 返回的已是「模型上下文 − 输出预留」的净可用值，
+    // 这里只把输出预留取出来展示，绝不能再从 maxCtx 里扣第二次。
+    const maxCtx = getAvailableContextTokens();
+    const outputReserve = getOutputReserveTokens(settings);
+    const stats = await computeHistoryTokenStats(settings, msgs);
+    const prefixInfo = resolvePrefixTokens(stats.total);
+    const prefixTokens = Math.max(0, Math.round(Number(prefixInfo.value) || 0));
+    const retainTokens = Math.round(stats.retained);
 
-    if (settings.activePreset === 'custom') {
-        // 用户切到自定义后，m 交回手动控制
-        $m.prop('readonly', false);
-        const $auto = $('#tokensaving_m_auto');
-        if ($auto.length) $auto.text(t('window_m_manual'));
-        return;
+    // 前缀和保留轮都不可压缩，必须先扣掉，否则会出现「压完仍然超预算」。
+    const budget = Math.max(0, maxCtx - prefixTokens - retainTokens);
+    const fill = getFillTarget(settings);
+    const triggerTokens = budget * fill;
+    const compressible = stats.compressible;
+    const totalRounds = Math.floor(msgs.length / 2);
+
+    // m 仅展示：按窗口预算与近期平均消息量估算还能再聊多少轮。
+    const avgTok = avgTokensPerMessage(msgs);
+    const avgRound = avgTok * 2;
+    const m = avgRound > 0
+        ? Math.max(0, Math.min(500, Math.floor(triggerTokens / avgRound)))
+        : Math.max(0, Number(settings?.m) || 0);
+    const windowMaxRounds = n + m;
+
+    const info = {
+        maxCtx,
+        outputReserve,
+        prefixTokens,
+        prefixSource: prefixInfo.source,
+        retainTokens,
+        retainCount: stats.retainCount,
+        retainChars: stats.retainedChars,
+        budget,
+        fill,
+        triggerTokens,
+        compressible,
+        totalTokens: stats.total,
+        stats,
+        avgTok,
+        avgRound,
+        m,
+        totalRounds,
+        windowMaxRounds,
+        roundsLeft: Math.max(0, windowMaxRounds - totalRounds),
+        ratio: budget > 0 ? compressible / budget : (compressible > 0 ? 1 : 0),
+    };
+
+    if (diagMode) {
+        console.log('[TokenSaving 诊断] 真实 token 窗口预算', {
+            '可用上下文（已扣输出预留）': maxCtx,
+            '输出预留（仅展示，不重复扣）': outputReserve,
+            '固定前缀 tok': prefixTokens,
+            '前缀来源': info.prefixSource,
+            '保留 n 轮 tok': retainTokens,
+            '窗口预算 B': budget,
+            '可压缩历史 Hc': compressible,
+            '触发线 Hc': Math.round(triggerTokens),
+            '填充目标': `${Math.round(fill * 100)}%`,
+            '可见消息条数': msgs.length,
+            '平均单条 tok': Math.round(avgTok * 10) / 10,
+            '展示用 m': m,
+            '窗口上限轮数 n+m': windowMaxRounds,
+            '还能聊轮数': info.roundsLeft,
+        });
     }
 
-    const r = computeAdaptiveM(settings, visibleMsgs);
+    return info;
+}
+
+// m 只做展示：始终只读，由真实 token 窗口预算推算，不参与触发。
+function updateAutoWindowParams(settings, visibleMsgs, info) {
+    const $m = $('#tokensaving_m');
+    if (!$m.length || !info) return;
+
+    const r = info;
     $m.prop('readonly', true).val(r.m);
     settings.m = r.m;
     // m 刚被改写，立即刷新「当前配置」标签，保证它与输入框显示同一个值
     updatePresetCurrentLabel(settings);
 
     const $auto = $('#tokensaving_m_auto');
-    if ($auto.length) {
-        if (diagMode) {
-            // 诊断模式：把计算依据全部摊开，便于定位「m 为何是这个值」
-            const compact = prefixState.breakdownCompact;
-            const fillPct = Math.round((r.fillTarget ?? getFillTarget(settings)) * 100);
-            const nVal = Math.max(1, Number(settings.n) || 5);
-            // 把换算过程与「均值取自哪些消息」都摊开，避免单位与样本范围产生歧义
-            const avgPerMsg = Math.round(r.avgTok * 10) / 10;
-            const avgPerRound = Math.round(r.avgRoundTokens * 10) / 10;
-            const target = Math.round(r.targetTokens);
-            const roundsFit = avgPerRound > 0 ? Math.floor(target / avgPerRound) : 0;
-            const msgsFit = avgPerMsg > 0 ? Math.floor(target / avgPerMsg) : 0;
-            const avgSampleMsgs = Math.min(RECENT_AVG_WINDOW, r.msgCount);
-            const avgSampleRounds = Math.floor(avgSampleMsgs / 2);
-            $auto.text(
-                `🔍 可用上下文 ${r.baseCtx}（ST 已扣输出预留 ${r.responseLength}）`
-                + ` − 前缀 ${r.prefixTokens}（${r.prefixSource}）`
-                + ` = 窗口预算 ${r.budget}`
-                + `\n📊 可见历史 ${r.msgCount} 条 / ${Math.floor(r.msgCount / 2)} 轮`
-                + ` · 均值取自最近 ${avgSampleRounds} 轮（${avgSampleMsgs} 条）`
-                + `：${avgPerMsg} tok/条 × 2 = ${avgPerRound} tok/轮`
-                + `\n🎯 目标 ${target} tok = 窗口预算 ${r.budget} × ${fillPct}%`
-                + ` ÷ ${avgPerRound} tok/轮 = ${roundsFit} 轮（= ${msgsFit} 条消息）`
-                + ` − n ${nVal} → m=${r.m}，窗口上限 ${nVal + r.m} 轮`
-                + (compact ? `\n📐 前缀构成：${compact}` : '\n📐 前缀构成：暂无（先正常发一条消息以捕获实测数据）')
-            );
-        } else {
-            $auto.text(r.fallback || r.avgTok <= 0
-                ? t('window_m_auto_idle')
-                : t('window_m_auto_detail', {
-                    avg: Math.round(r.avgTok),
-                    fill: Math.round((r.fillTarget ?? getFillTarget(settings)) * 100),
-                    recent: Math.min(RECENT_AVG_WINDOW, (Array.isArray(visibleMsgs) ? visibleMsgs.length : 0)),
-                    prefix: r.prefixTokens,
-                }));
-        }
+    if (!$auto.length) return;
+
+    const fillPct = Math.round((r.fill ?? getFillTarget(settings)) * 100);
+    const compact = prefixState.breakdownCompact || '';
+    const sampleMsgs = Math.min(RECENT_AVG_WINDOW, Array.isArray(visibleMsgs) ? visibleMsgs.length : 0);
+
+    if (diagMode) {
+        // 诊断模式：把窗口预算的每一步都摊开，便于定位数字来源
+        $auto.text(
+            `🔍 可用上下文 ${r.maxCtx}（原始 ${r.maxCtx + r.outputReserve} − 输出预留 ${r.outputReserve}）`
+            + ` − 固定前缀 ${r.prefixTokens}（${r.prefixSource}）`
+            + ` − 保留 ${r.retainCount} 条原文 ${r.retainTokens} tok`
+            + ` = 窗口预算 ${r.budget} tok`
+            + `\n📊 可压缩历史 ${r.compressible} tok / 触发线 ${Math.round(r.triggerTokens)} tok（${fillPct}%）`
+            + ` · 合计 ${r.stats.total} tok / ${r.totalRounds} 轮`
+            + `\n🎯 还能聊约 ${r.roundsLeft} 轮`
+            + `（均值取自最近 ${Math.min(RECENT_AVG_ROUNDS, Math.floor(sampleMsgs / 2))} 轮`
+            + `：${Math.round(r.avgTok * 10) / 10} tok/条 × 2 = ${Math.round(r.avgRound * 10) / 10} tok/轮）`
+            + (compact ? `\n📐 前缀构成：${compact}` : '\n📐 前缀构成：暂无（先正常发一条消息以捕获实测数据）')
+        );
+    } else {
+        $auto.text(r.avgRound <= 0
+            ? t('window_m_auto_idle')
+            : t('window_m_auto_detail', {
+                budget: r.budget,
+                used: r.compressible,
+                rounds: r.roundsLeft,
+                prefix: r.prefixTokens,
+                retain: r.retainTokens,
+            }));
     }
     // 窗口徽标由 renderWindowVisual 统一维护（含已占用轮数），此处不再覆盖
 }
@@ -2580,77 +2702,21 @@ function updateCompressionEstimate(settings, visibleMsgs) {
     }
 }
 
-// 进度条按「窗口占用 ÷ 窗口预算」着色：达填充目标（settings.fillPercent）变红（即该压缩了）
-function applyContextPercent(percent, settings) {
-    $('#tokensaving_ctx').text(`${percent.toFixed(0)}%`);
+// 进度条显示真实上下文占用；红色阈值由真实 token 触发点换算而来。
+function applyContextPercent(percent, settings, triggerPercent = null) {
+    const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+    $('#tokensaving_ctx').text(`${pct.toFixed(0)}%`);
 
     const $bar = $('#tokensaving_progress_bar');
-    $bar.css('width', `${percent}%`);
+    $bar.css('width', `${pct}%`);
     $bar.removeClass('is-warn is-error');
 
-    const fillPercent = Math.round(getFillTarget(settings) * 100);
-    if (percent >= fillPercent) $bar.addClass('is-error');
-    else if (percent >= fillPercent - 20) $bar.addClass('is-warn');
-}
-
-const realTokenState = {
-    lastKey: '',
-    lastTokens: 0,
-    lastRunTs: 0,
-    inFlight: false,
-};
-const REAL_TOKEN_TTL = 5000;
-const REAL_TOKEN_MIN_INTERVAL = 800;
-
-function buildChatKey(visibleMsgs) {
-    if (!visibleMsgs.length) return '0';
-    const last = visibleMsgs[visibleMsgs.length - 1]?.mes || '';
-    const totalLen = visibleMsgs.reduce((s, x) => s + (x.mes?.length || 0), 0);
-    return `${visibleMsgs.length}|${totalLen}|${last.slice(-32)}`;
-}
-
-function scheduleRealTokenCount(visibleMsgs, maxTokens, settings) {
-    if (!visibleMsgs.length) return;
-
-    const key = buildChatKey(visibleMsgs);
-    const now = Date.now();
-
-    if (key === realTokenState.lastKey && (now - realTokenState.lastRunTs) < REAL_TOKEN_TTL) {
-        const pct = Math.min(100, (realTokenState.lastTokens / maxTokens) * 100);
-        applyContextPercent(pct, settings);
-        return;
-    }
-
-    if (realTokenState.inFlight) return;
-    if ((now - realTokenState.lastRunTs) < REAL_TOKEN_MIN_INTERVAL) return;
-
-    realTokenState.inFlight = true;
-    realTokenState.lastRunTs = now;
-
-    const fullText = visibleMsgs.map(x => x.mes).join('\n');
-
-    countTokens(fullText).then(tokens => {
-        realTokenState.inFlight = false;
-        if (!Number.isFinite(tokens) || tokens <= 0) return;
-
-        realTokenState.lastKey = key;
-        realTokenState.lastTokens = tokens;
-
-        const ctxNow = SillyTavern.getContext();
-        const visNow = (ctxNow.chat || []).filter(x => x.mes && !x.is_system);
-        if (buildChatKey(visNow) !== key) return;
-
-        let maxNow = 4096;
-        try {
-            if (typeof getMaxPromptTokens === 'function') maxNow = getMaxPromptTokens() || 4096;
-        } catch { /* ignore */ }
-
-        const pct = Math.min(100, (tokens / maxNow) * 100);
-        applyContextPercent(pct, settings);
-    }).catch(err => {
-        realTokenState.inFlight = false;
-        console.warn('TokenSaving: 真实 token 计数失败', err?.message || err);
-    });
+    const trigger = Number.isFinite(triggerPercent)
+        ? Math.max(1, Math.min(100, triggerPercent))
+        : Math.round(getFillTarget(settings) * 100);
+    const warnAt = Math.max(0, trigger - 10);
+    if (pct >= trigger) $bar.addClass('is-error');
+    else if (pct >= warnAt) $bar.addClass('is-warn');
 }
 
 // 分区摘要式窗口可视化：

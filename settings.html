@@ -60,7 +60,7 @@
                 </div>
 
                 <div class="ts-preset-hint" data-i18n="preset_hint">
-                    根据当前模型上下文长度自动选择最优参数（n=5，滑动窗口增量按上下文翻倍）。
+                    按当前模型上下文自动配置保留轮数、摘要上限与窗口预算；触发由真实 token 决定。
                 </div>
 
                 <div class="ts-preset-grid" style="grid-template-columns: 1fr;">
@@ -122,7 +122,7 @@
                                 <label for="tokensaving_m"><span data-i18n="window_m_label">滑动窗口增量</span> <code>m</code></label>
                                 <input id="tokensaving_m" type="number" min="1" max="500" value="20" class="ts-num" readonly />
                             </div>
-                            <small class="ts-hint" data-i18n="window_m_desc">可见轮数超过 n+m 时触发压缩，压缩后回到 n 轮</small>
+                            <small class="ts-hint" data-i18n="window_m_desc">参考值：按窗口预算与近期平均消息量估算，只用于展示，不参与触发</small>
                             <small class="ts-hint ts-hint-auto" id="tokensaving_m_auto" data-i18n="window_m_auto">自动计算中…</small>
                         </div>
 
@@ -147,7 +147,7 @@
                                 <label for="tokensaving_fill_percent" data-i18n="fill_percent_label">窗口填充目标 (%)</label>
                                 <input id="tokensaving_fill_percent" type="number" min="50" max="100" value="88" class="ts-num" />
                             </div>
-                            <small class="ts-hint" data-i18n="fill_percent_desc">自动计算 m 时，把「可用上下文 − 前缀」这段聊天窗口填到该比例即触发压缩。默认 88%（实测 90% 会刚好挤出上下文）。改动后转为「自定义配置」，点「自动」预设可恢复默认值。</small>
+                            <small class="ts-hint" data-i18n="fill_percent_desc">触发阈值：可压缩历史（可见历史 − 保留 n 轮原文）达到窗口预算的该比例时压缩。窗口预算 = 可用上下文（已扣输出预留）− 固定前缀 − 保留 n 轮。默认 88%。改动后转为「自定义配置」，点「自动」预设可恢复默认值。</small>
                         </div>
 
                         <div class="ts-field">
@@ -195,7 +195,7 @@
                                 <label for="tokensaving_prefix_tokens" data-i18n="prefix_tokens_label">前缀占用 (tok)</label>
                                 <input id="tokensaving_prefix_tokens" type="number" class="ts-num ts-num-locked" readonly tabindex="-1" />
                             </div>
-                            <small class="ts-hint" data-i18n="prefix_tokens_desc">世界书 + 角色设定 + 系统提示词等恒定内容占用的上下文，由插件在每次生成时自动测量（不可手动修改）。计算自适应 m 时会先扣掉它，否则「前缀 + 历史」会超出上下文窗口。</small>
+                            <small class="ts-hint" data-i18n="prefix_tokens_desc">主提示词 + 人格描述 + 世界书 + 保留的 n 轮原文等固定开销，由插件自动测量（不可手动修改）。窗口预算会先扣除它，避免「前缀 + 保留轮」挤爆上下文。</small>
                             <small class="ts-hint ts-prefix-status" id="tokensaving_prefix_status"></small>
                         </div>
                     </div>
@@ -230,7 +230,7 @@
 
             <!-- 页脚 -->
             <div class="ts-footer">
-                <span data-i18n="footer_hint">💡 实测最优：n=5，滑动窗口增量 4096→14 / 8192→28 / 16k→56 / 100k→112</span>
+                <span data-i18n="footer_hint">💡 触发由真实 token 决定：可压缩历史填满窗口预算的 88% 即压缩；m 仅作展示</span>
             </div>
 
         </div>
